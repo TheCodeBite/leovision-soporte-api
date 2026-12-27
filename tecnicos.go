@@ -1,0 +1,229 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/go-sql-driver/mysql"
+)
+
+type colonia struct {
+	ID     int64  `json:"id"`
+	Nombre string `json:"nombre"`
+}
+
+type relacion struct {
+	ID      int64   `json:"id"`
+	Colonia colonia `json:"colonia"`
+}
+
+type fichaTecnico struct {
+	ID         int64      `json:"id"`
+	Nombre     string     `json:"nombre"`
+	Apellidos  string     `json:"apellidos"`
+	Telefono   string     `json:"telefono"`
+	Activo     bool       `json:"activo"`
+	Abiertos   int        `json:"abiertos"`
+	Instalar   int        `json:"instalaciones"`
+	Relaciones []relacion `json:"relaciones"`
+}
+
+// normalizarTelefono deja solo los 10 dígitos nacionales; regresa "" si no es válido.
+func normalizarTelefono(t string) string {
+	var b strings.Builder
+	for _, c := range t {
+		if c >= '0' && c <= '9' {
+			b.WriteRune(c)
+		}
+	}
+	d := b.String()
+	if len(d) == 13 && strings.HasPrefix(d, "521") {
+		d = d[3:]
+	} else if len(d) == 12 && strings.HasPrefix(d, "52") {
+		d = d[2:]
+	}
+	if len(d) != 10 {
+		return ""
+	}
+	return d
+}
+
+func duplicado(err error) bool {
+	var e *mysql.MySQLError
+	return errors.As(err, &e) && e.Number == 1062
+}
+
+func (s *servidor) listarTecnicos(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	filas, err := s.db.QueryContext(r.Context(), `SELECT t.id_tecnico, t.nombre, t.apellidos, t.telefono, t.activo,
+			(SELECT COUNT(*) FROM ticket k WHERE k.tecnicofk = t.id_tecnico AND k.estado IN ('ASIGNADO','TOMADO','ATENDIENDO')),
+			(SELECT COUNT(*) FROM solicitud_contrato k WHERE k.tecnicofk = t.id_tecnico AND `+contratoAbierto+`),
+			tc.id, c.id, c.comentario
+		FROM tecnico t
+		LEFT JOIN tecnico_colonia tc ON tc.tecnicofk = t.id_tecnico
+		LEFT JOIN colonia c ON c.id = tc.coloniafk
+		WHERE t.administrador_fk = ? AND t.fk_idempresa = ?
+		ORDER BY t.activo DESC, t.nombre, t.apellidos, t.id_tecnico, c.comentario`, e.ID, e.Empresa)
+	if err != nil {
+		return nil, err
+	}
+	defer filas.Close()
+	lista := []*fichaTecnico{}
+	for filas.Next() {
+		t := &fichaTecnico{Relaciones: []relacion{}}
+		var idRel, idCol sql.NullInt64
+		var nombreCol sql.NullString
+		if err := filas.Scan(&t.ID, &t.Nombre, &t.Apellidos, &t.Telefono, &t.Activo, &t.Abiertos, &t.Instalar, &idRel, &idCol, &nombreCol); err != nil {
+			return nil, err
+		}
+		if n := len(lista); n > 0 && lista[n-1].ID == t.ID {
+			t = lista[n-1]
+		} else {
+			lista = append(lista, t)
+		}
+		if idRel.Valid {
+			t.Relaciones = append(t.Relaciones, relacion{idRel.Int64, colonia{idCol.Int64, nombreCol.String}})
+		}
+	}
+	return lista, filas.Err()
+}
+
+type datosTecnico struct {
+	Nombre, Apellidos, Telefono, Contrasena string
+	Activo                                  *bool
+}
+
+func (d *datosTecnico) validar(exigirClave bool) error {
+	d.Nombre, d.Apellidos = strings.TrimSpace(d.Nombre), strings.TrimSpace(d.Apellidos)
+	d.Telefono = normalizarTelefono(d.Telefono)
+	switch {
+	case utf8.RuneCountInString(d.Nombre) < 3 || utf8.RuneCountInString(d.Nombre) > 100:
+		return fallo(http.StatusBadRequest, "El nombre debe tener entre 3 y 100 letras.")
+	case d.Apellidos == "" || utf8.RuneCountInString(d.Apellidos) > 150:
+		return fallo(http.StatusBadRequest, "Escribe los apellidos.")
+	case d.Telefono == "":
+		return fallo(http.StatusBadRequest, "El teléfono debe tener 10 dígitos.")
+	case d.Activo == nil:
+		return fallo(http.StatusBadRequest, "Elige el estado del técnico.")
+	case (exigirClave || d.Contrasena != "") && (utf8.RuneCountInString(d.Contrasena) < 6 || len(d.Contrasena) > 200):
+		return fallo(http.StatusBadRequest, "La contraseña debe tener al menos 6 caracteres.")
+	}
+	return nil
+}
+
+var errTelefono = fallo(http.StatusConflict, "Ya existe un técnico registrado con ese teléfono.")
+
+func (s *servidor) crearTecnico(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	var d datosTecnico
+	if err := leer(w, r, &d); err != nil {
+		return nil, err
+	}
+	if err := d.validar(true); err != nil {
+		return nil, err
+	}
+	hash, err := cifrarContrasena(d.Contrasena)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(r.Context(), `INSERT INTO tecnico
+			(nombre, apellidos, telefono, contrasena, activo, puestofk, administrador_fk, fk_idempresa, fecha_creacion)
+		SELECT ?, ?, ?, ?, ?, p.id, ?, ?, ? FROM puesto p WHERE p.descripcion = 'Tecnico' ORDER BY p.id LIMIT 1`,
+		d.Nombre, d.Apellidos, d.Telefono, hash, *d.Activo, e.ID, e.Empresa, s.ahora())
+	if duplicado(err) {
+		return nil, errTelefono
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("falta el puesto 'Tecnico': ejecuta sql/001_soporte_tecnico.sql")
+	}
+	id, err := res.LastInsertId()
+	return map[string]int64{"id": id}, err
+}
+
+func (s *servidor) editarTecnico(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	id, err := idRuta(r)
+	if err != nil {
+		return nil, err
+	}
+	var d datosTecnico
+	if err := leer(w, r, &d); err != nil {
+		return nil, err
+	}
+	if err := d.validar(false); err != nil {
+		return nil, err
+	}
+	hash := ""
+	if d.Contrasena != "" {
+		if hash, err = cifrarContrasena(d.Contrasena); err != nil {
+			return nil, err
+		}
+	}
+	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET nombre = ?, apellidos = ?, telefono = ?, activo = ?,
+			contrasena = IF(? = '', contrasena, ?)
+		WHERE id_tecnico = ? AND administrador_fk = ? AND fk_idempresa = ?`,
+		d.Nombre, d.Apellidos, d.Telefono, *d.Activo, hash, hash, id, e.ID, e.Empresa)
+	if duplicado(err) {
+		return nil, errTelefono
+	}
+	return confirmar(res, err, "No encontramos ese técnico.")
+}
+
+func confirmar(res sql.Result, err error, noExiste string) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, errors.Join(err, fallo(http.StatusNotFound, noExiste))
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *servidor) coloniasAdministrador(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	filas, err := s.db.QueryContext(r.Context(), `SELECT DISTINCT c.id, c.comentario
+		FROM administrador_colonia ac JOIN colonia c ON c.id = ac.coloniafk
+		WHERE ac.clientefk = ? AND c.fk_idempresa = ? ORDER BY c.comentario`, e.ID, e.Empresa)
+	if err != nil {
+		return nil, err
+	}
+	defer filas.Close()
+	lista := []colonia{}
+	for filas.Next() {
+		var c colonia
+		if err := filas.Scan(&c.ID, &c.Nombre); err != nil {
+			return nil, err
+		}
+		lista = append(lista, c)
+	}
+	return lista, filas.Err()
+}
+
+// crearRelacion solo inserta si el técnico y la colonia pertenecen a este administrador.
+func (s *servidor) crearRelacion(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	var d struct{ IdTecnico, IdColonia int64 }
+	if err := leer(w, r, &d); err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(r.Context(), `INSERT INTO tecnico_colonia (tecnicofk, coloniafk, fecha_asignacion)
+		SELECT t.id_tecnico, c.id, ? FROM tecnico t JOIN colonia c ON c.fk_idempresa = t.fk_idempresa
+		WHERE t.id_tecnico = ? AND t.administrador_fk = ? AND t.fk_idempresa = ? AND c.id = ?
+		  AND EXISTS (SELECT 1 FROM administrador_colonia ac WHERE ac.clientefk = ? AND ac.coloniafk = c.id)`,
+		s.ahora(), d.IdTecnico, e.ID, e.Empresa, d.IdColonia, e.ID)
+	if duplicado(err) {
+		return nil, fallo(http.StatusConflict, "Ese técnico ya tiene asignada esa colonia.")
+	}
+	return confirmar(res, err, "Solo puedes asignar tus propias colonias a tus técnicos.")
+}
+
+func (s *servidor) eliminarRelacion(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	id, err := idRuta(r)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(r.Context(), `DELETE tc FROM tecnico_colonia tc JOIN tecnico t ON t.id_tecnico = tc.tecnicofk
+		WHERE tc.id = ? AND t.administrador_fk = ? AND t.fk_idempresa = ?`, id, e.ID, e.Empresa)
+	return confirmar(res, err, "Esa relación ya no existe.")
+}
