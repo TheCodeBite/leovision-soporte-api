@@ -181,7 +181,7 @@ func (s *servidor) datosPublicos(_ http.ResponseWriter, r *http.Request) (any, e
 
 type datosContrato struct {
 	Nombre, Apellidos, Telefono, Direccion, Referencia, Comentarios string
-	IdColonia, IdPaquete, IdPlan                                    int64
+	IdTecnico, IdColonia, IdPaquete, IdPlan                         int64
 	Sitio                                                           string // Campo trampa: una persona nunca lo ve ni lo llena.
 }
 
@@ -254,7 +254,7 @@ func (s *servidor) contratarPublico(w http.ResponseWriter, r *http.Request) (any
 	if repetidas > 0 {
 		return nil, fallo(http.StatusConflict, "Ya tenemos una solicitud con ese teléfono. Te llamaremos para agendar la instalación.")
 	}
-	id, err := s.guardarContrato(r.Context(), d, s.cfg.empresaPublica, nil, "El cliente, desde la página")
+	id, err := s.guardarContrato(r.Context(), d, s.cfg.empresaPublica, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -263,12 +263,21 @@ func (s *servidor) contratarPublico(w http.ResponseWriter, r *http.Request) (any
 }
 
 // guardarContrato confirma que la colonia y el plan existan y sean de la empresa.
-func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa int64, empleado any, actor string) (int64, error) {
+// Sin empleado (nil), lo pidió el cliente desde la página.
+func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa int64, e *empleado) (int64, error) {
+	var levanto any
+	actor := "El cliente, desde la página"
+	if e != nil {
+		levanto, actor = e.ID, e.Nombre
+		if d.IdTecnico != 0 && !e.Asigna {
+			return 0, errPermiso
+		}
+	}
 	var nombre sql.NullString
 	var precio sql.NullInt64
 	var idPlan, idPaquete any
 	var err error
-	if empleado == nil {
+	if e == nil {
 		idPlan = d.IdPlan
 		err = s.db.QueryRowContext(ctx, `SELECT nombre, COALESCE(precio_promocional, precio) FROM plan_publico WHERE id_plan = ? AND activo = 1`,
 			d.IdPlan).Scan(&nombre, &precio)
@@ -291,7 +300,7 @@ func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa
 			 plan_nombre, plan_precio, levantado_por, fk_idempresa, fecha_creacion)
 		SELECT ?, ?, ?, c.id, ?, ?, ?, ?, ?, ?, ?, ?, c.fk_idempresa, ? FROM colonia c WHERE c.id = ? AND c.fk_idempresa = ?`,
 			d.Nombre, d.Apellidos, d.Telefono, textoOpcional(d.Direccion), d.Referencia, textoOpcional(d.Comentarios), idPlan, idPaquete,
-			nombre, precio, empleado, ahora, d.IdColonia, empresa)
+			nombre, precio, levanto, ahora, d.IdColonia, empresa)
 		if err != nil {
 			return err
 		}
@@ -301,7 +310,10 @@ func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa
 		if id, err = res.LastInsertId(); err != nil {
 			return err
 		}
-		return anotarContrato(ctx, tx, id, "PENDIENTE", actor, nil, ahora)
+		if err := anotarContrato(ctx, tx, id, "PENDIENTE", actor, nil, ahora); err != nil || e == nil || d.IdTecnico == 0 {
+			return err
+		}
+		return entregarContrato(ctx, tx, *e, id, d.IdTecnico, ahora)
 	})
 	return id, err
 }
@@ -349,7 +361,7 @@ func (s *servidor) crearContrato(w http.ResponseWriter, r *http.Request, e emple
 	if err := d.validar(); err != nil {
 		return nil, err
 	}
-	id, err := s.guardarContrato(r.Context(), d, e.Empresa, e.ID, e.Nombre)
+	id, err := s.guardarContrato(r.Context(), d, e.Empresa, &e)
 	return map[string]int64{"id": id}, err
 }
 
@@ -504,21 +516,23 @@ func (s *servidor) asignarContrato(w http.ResponseWriter, r *http.Request, e emp
 		if actual.Valid && actual.Int64 == d.IdTecnico {
 			return fallo(http.StatusConflict, "Ese técnico ya tiene asignada esta instalación.")
 		}
-		var apto bool
-		if err := tx.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tecnico WHERE id_tecnico = ? AND activo = 1 AND administrador_fk = ? AND fk_idempresa = ?)`,
-			d.IdTecnico, e.ID, e.Empresa).Scan(&apto); err != nil {
-			return err
-		}
-		if !apto {
-			return fallo(http.StatusBadRequest, "Elige uno de tus técnicos activos.")
-		}
-		// Al cambiar de técnico, el nuevo empieza desde el principio.
-		if _, err := tx.ExecContext(r.Context(), `UPDATE solicitud_contrato SET estado = 'ASIGNADO', tecnicofk = ?, asignado_por = ?,
-			fecha_asignacion = ?, fecha_tomado = NULL, fecha_atendiendo = NULL WHERE id_solicitud = ?`, d.IdTecnico, e.ID, ahora, id); err != nil {
-			return err
-		}
-		return anotarContrato(r.Context(), tx, id, "ASIGNADO", e.Nombre, d.IdTecnico, ahora)
+		return entregarContrato(r.Context(), tx, e, id, d.IdTecnico, ahora)
 	}))
+}
+
+// entregarContrato pone la instalación en manos del técnico, al levantarla o después.
+func entregarContrato(ctx context.Context, tx *sql.Tx, e empleado, id, idTecnico int64, ahora time.Time) error {
+	if apto, err := tecnicoApto(ctx, tx, e, idTecnico, 0); err != nil {
+		return err
+	} else if !apto {
+		return fallo(http.StatusBadRequest, "Elige un técnico activo de tu equipo.")
+	}
+	// Al cambiar de técnico, el nuevo empieza desde el principio.
+	if _, err := tx.ExecContext(ctx, `UPDATE solicitud_contrato SET estado = 'ASIGNADO', tecnicofk = ?, asignado_por = ?,
+		fecha_asignacion = ?, fecha_tomado = NULL, fecha_atendiendo = NULL WHERE id_solicitud = ?`, idTecnico, e.ID, ahora, id); err != nil {
+		return err
+	}
+	return anotarContrato(ctx, tx, id, "ASIGNADO", e.Nombre, idTecnico, ahora)
 }
 
 func (s *servidor) tomarContrato(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {

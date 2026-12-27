@@ -4,7 +4,7 @@ Microservicio de técnicos, reportes (tickets) y contratos de LeovisionTV. Está
 
 ## Levantarlo en tu computadora
 
-1. **Crea las tablas** en tu base local. En DataGrip, con tu base local elegida, ejecuta completos y en orden `sql/001_soporte_tecnico.sql`, `sql/002_contratos.sql` y `sql/003_asignar_instalaciones.sql`. Se pueden ejecutar más de una vez sin duplicar nada.
+1. **Crea las tablas** en tu base local. En DataGrip, con tu base local elegida, ejecuta completos y en orden `sql/001_soporte_tecnico.sql`, `sql/002_contratos.sql`, `sql/003_asignar_instalaciones.sql` y `sql/004_cobradores.sql`. Se pueden ejecutar más de una vez sin duplicar nada.
 2. **Instala Go 1.24 o más nuevo** (https://go.dev/dl). Compruébalo con `go version`.
 3. **Revisa el archivo `.env`.** Copia `.env.example` como `.env` y llena `TOKEN_KEY` (cópiala de `SECRET_KEY` en `TokenEncryptionUtil.java`) y `SESION_SECRETO` (32 caracteres al azar o más). `DB_NAME` debe ser el nombre de tu base local.
 4. **Arranca el servicio** desde esta carpeta:
@@ -54,6 +54,13 @@ Microservicio de técnicos, reportes (tickets) y contratos de LeovisionTV. Está
 - Si el administrador cambia de técnico, el reporte vuelve a `ASIGNADO` y el cambio queda en `ticket_historial`.
 - La sesión del técnico dura 24 horas exactas. Si lo desactivas, deja de funcionar al momento.
 
+## Cobradores
+
+- Solo su administrador los edita, les da el permiso de asignar técnicos (`cliente.asigna_tecnico = 1`) y los da de baja o reactiva.
+- Con permiso, el cobrador elige técnico al levantar un reporte o contrato, entre los técnicos activos de su administrador. Después de guardar, solo el administrador lo cambia.
+- La baja es lógica: `cliente.activo = 1` significa dado de baja (0 = activo). En `tecnico` es al revés: 1 = activo. No se borra nada.
+- Quien está de baja no puede iniciar sesión y, si tenía una abierta, el servicio responde 423 y el panel la cierra.
+
 ## Contratos
 
 - Se guardan en `solicitud_contrato`, aparte de los clientes. Los levantan administradores, cobradores, el dueño o el propio cliente desde la página.
@@ -79,4 +86,3 @@ INSERT INTO tipo_fallo (descripcion) VALUES ('Lentitud en el servicio');
 -- Para ocultar uno sin borrar su historial:
 UPDATE tipo_fallo SET activo = 0 WHERE descripcion = 'Lentitud en el servicio';
 ```
-"# leovision-soporte-api" 

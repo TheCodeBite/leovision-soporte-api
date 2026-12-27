@@ -389,8 +389,8 @@ func textoOpcional(t string) any {
 
 func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
 	var d struct {
-		IdUsuario, IdTipoFallo int64
-		Telefono, Descripcion  string
+		IdUsuario, IdTipoFallo, IdTecnico int64
+		Telefono, Descripcion             string
 	}
 	if err := leer(w, r, &d); err != nil {
 		return nil, err
@@ -401,6 +401,9 @@ func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e emplea
 	}
 	if utf8.RuneCountInString(d.Descripcion) > 2000 {
 		return nil, fallo(http.StatusBadRequest, "La descripción no puede pasar de 2000 caracteres.")
+	}
+	if d.IdTecnico != 0 && !e.Asigna {
+		return nil, errPermiso
 	}
 	ahora := s.ahora()
 	var id int64
@@ -419,7 +422,14 @@ func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e emplea
 		if id, err = res.LastInsertId(); err != nil {
 			return err
 		}
-		return anotar(r.Context(), tx, id, "PENDIENTE", e.Nombre, nil, ahora)
+		if err := anotar(r.Context(), tx, id, "PENDIENTE", e.Nombre, nil, ahora); err != nil || d.IdTecnico == 0 {
+			return err
+		}
+		var idColonia int64
+		if err := tx.QueryRowContext(r.Context(), `SELECT coloniafk FROM ticket WHERE id_ticket = ?`, id).Scan(&idColonia); err != nil {
+			return err
+		}
+		return entregarTicket(r.Context(), tx, e, id, d.IdTecnico, idColonia, ahora)
 	})
 	return map[string]any{"id": id, "creado": ahora}, err
 }
@@ -453,22 +463,23 @@ func (s *servidor) asignarReporte(w http.ResponseWriter, r *http.Request, e empl
 		if actual.Valid && actual.Int64 == d.IdTecnico {
 			return fallo(http.StatusConflict, "Ese técnico ya tiene asignado este reporte.")
 		}
-		var apto int
-		if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tecnico t JOIN tecnico_colonia tc ON tc.tecnicofk = t.id_tecnico
-			WHERE t.id_tecnico = ? AND t.activo = 1 AND t.administrador_fk = ? AND t.fk_idempresa = ? AND tc.coloniafk = ?`,
-			d.IdTecnico, e.ID, e.Empresa, idColonia).Scan(&apto); err != nil {
-			return err
-		}
-		if apto == 0 {
-			return fallo(http.StatusBadRequest, "Ese técnico no está activo o no tiene asignada la colonia del cliente.")
-		}
-		// Al reasignar, el nuevo técnico empieza el proceso desde el principio.
-		if _, err := tx.ExecContext(r.Context(), `UPDATE ticket SET estado = 'ASIGNADO', tecnicofk = ?, asignado_por = ?, fecha_asignacion = ?,
-			fecha_tomado = NULL, fecha_atendiendo = NULL WHERE id_ticket = ?`, d.IdTecnico, e.ID, ahora, id); err != nil {
-			return err
-		}
-		return anotar(r.Context(), tx, id, "ASIGNADO", e.Nombre, d.IdTecnico, ahora)
+		return entregarTicket(r.Context(), tx, e, id, d.IdTecnico, idColonia, ahora)
 	}))
+}
+
+// entregarTicket pone el reporte en manos del técnico, al levantarlo o después.
+func entregarTicket(ctx context.Context, tx *sql.Tx, e empleado, id, idTecnico, idColonia int64, ahora time.Time) error {
+	if apto, err := tecnicoApto(ctx, tx, e, idTecnico, idColonia); err != nil {
+		return err
+	} else if !apto {
+		return fallo(http.StatusBadRequest, "Ese técnico no está activo o no tiene asignada la colonia del cliente.")
+	}
+	// Al reasignar, el nuevo técnico empieza el proceso desde el principio.
+	if _, err := tx.ExecContext(ctx, `UPDATE ticket SET estado = 'ASIGNADO', tecnicofk = ?, asignado_por = ?, fecha_asignacion = ?,
+		fecha_tomado = NULL, fecha_atendiendo = NULL WHERE id_ticket = ?`, idTecnico, e.ID, ahora, id); err != nil {
+		return err
+	}
+	return anotar(ctx, tx, id, "ASIGNADO", e.Nombre, idTecnico, ahora)
 }
 
 func (s *servidor) tomarReporte(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {

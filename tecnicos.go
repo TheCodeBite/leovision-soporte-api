@@ -105,7 +105,7 @@ func (d *datosTecnico) validar(exigirClave bool) error {
 		return fallo(http.StatusBadRequest, "Escribe los apellidos.")
 	case d.Telefono == "":
 		return fallo(http.StatusBadRequest, "El teléfono debe tener 10 dígitos.")
-	case d.Activo == nil:
+	case exigirClave && d.Activo == nil: // Al editar, sin estado se conserva el actual.
 		return fallo(http.StatusBadRequest, "Elige el estado del técnico.")
 	case (exigirClave || d.Contrasena != "") && (utf8.RuneCountInString(d.Contrasena) < 6 || len(d.Contrasena) > 200):
 		return fallo(http.StatusBadRequest, "La contraseña debe tener al menos 6 caracteres.")
@@ -162,10 +162,10 @@ func (s *servidor) editarTecnico(w http.ResponseWriter, r *http.Request, e emple
 			return nil, err
 		}
 	}
-	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET nombre = ?, apellidos = ?, telefono = ?, activo = ?,
+	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET nombre = ?, apellidos = ?, telefono = ?, activo = COALESCE(?, activo),
 			contrasena = IF(? = '', contrasena, ?)
 		WHERE id_tecnico = ? AND administrador_fk = ? AND fk_idempresa = ?`,
-		d.Nombre, d.Apellidos, d.Telefono, *d.Activo, hash, hash, id, e.ID, e.Empresa)
+		d.Nombre, d.Apellidos, d.Telefono, d.Activo, hash, hash, id, e.ID, e.Empresa)
 	if duplicado(err) {
 		return nil, errTelefono
 	}

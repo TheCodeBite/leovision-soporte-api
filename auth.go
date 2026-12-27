@@ -29,11 +29,17 @@ const (
 	iteraciones    = 600_000
 )
 
-var errSesion = fallo(http.StatusUnauthorized, "Tu sesión terminó. Inicia sesión de nuevo.")
+var (
+	errSesion = fallo(http.StatusUnauthorized, "Tu sesión terminó. Inicia sesión de nuevo.")
+	// 423 le avisa al panel que cierre la sesión del cobrador dado de baja.
+	errBaja = fallo(http.StatusLocked, "Tu cuenta está dada de baja. Habla con tu administrador.")
+)
 
 type empleado struct {
 	ID, Puesto, Empresa int64
 	Nombre              string
+	Asigna              bool  // Puede asignar técnicos: el administrador siempre; el cobrador, con permiso.
+	Jefe                int64 // Administrador dueño de los técnicos que puede asignar.
 }
 
 type tecnico struct {
@@ -69,8 +75,11 @@ func (s *servidor) autenticarEmpleado(r *http.Request) (empleado, error) {
 	}
 
 	var clave string
-	err = s.db.QueryRowContext(r.Context(), `SELECT id, puestofk, fk_idempresa, CONCAT(nombre, ' ', apellidos), contrasena
-		FROM cliente WHERE id = ? AND fk_idempresa IS NOT NULL`, token.ID).Scan(&e.ID, &e.Puesto, &e.Empresa, &e.Nombre, &clave)
+	var baja bool
+	err = s.db.QueryRowContext(r.Context(), `SELECT id, puestofk, fk_idempresa, CONCAT(nombre, ' ', apellidos), contrasena,
+			puestofk = 2 AND COALESCE(activo, 0) = 1, puestofk = 1 OR (puestofk = 2 AND asigna_tecnico = 1),
+			IF(puestofk = 1, id, COALESCE(administrador_fk, 0))
+		FROM cliente WHERE id = ? AND fk_idempresa IS NOT NULL`, token.ID).Scan(&e.ID, &e.Puesto, &e.Empresa, &e.Nombre, &clave, &baja, &e.Asigna, &e.Jefe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, errSesion
 	}
@@ -79,6 +88,9 @@ func (s *servidor) autenticarEmpleado(r *http.Request) (empleado, error) {
 	}
 	if subtle.ConstantTimeCompare([]byte(clave), []byte(token.Contrasena)) != 1 {
 		return e, errSesion
+	}
+	if baja {
+		return e, errBaja
 	}
 	return e, nil
 }

@@ -102,12 +102,18 @@ func (s *servidor) rutas() http.Handler {
 	m.HandleFunc("GET "+base+"/tecnicos", s.personal(s.listarTecnicos, puestoAdministrador))
 	m.HandleFunc("POST "+base+"/tecnicos", s.personal(s.crearTecnico, puestoAdministrador))
 	m.HandleFunc("PUT "+base+"/tecnicos/{id}", s.personal(s.editarTecnico, puestoAdministrador))
+	m.HandleFunc("POST "+base+"/tecnicos/{id}/estado", s.personal(s.estadoTecnico, puestoAdministrador))
+	m.HandleFunc("GET "+base+"/cobradores", s.personal(s.listarCobradores, puestoAdministrador))
+	m.HandleFunc("PUT "+base+"/cobradores/{id}", s.personal(s.editarCobrador, puestoAdministrador))
+	m.HandleFunc("POST "+base+"/cobradores/{id}/estado", s.personal(s.estadoCobrador, puestoAdministrador))
 	m.HandleFunc("GET "+base+"/colonias", s.personal(s.coloniasAdministrador, puestoAdministrador))
 	m.HandleFunc("POST "+base+"/relaciones", s.personal(s.crearRelacion, puestoAdministrador))
 	m.HandleFunc("DELETE "+base+"/relaciones/{id}", s.personal(s.eliminarRelacion, puestoAdministrador))
 	m.HandleFunc("POST "+base+"/reportes/{id}/asignar", s.personal(s.asignarReporte, puestoAdministrador))
 
 	// Administrador y cobrador
+	m.HandleFunc("GET "+base+"/mi-cuenta", s.personal(s.miCuenta, puestoAdministrador, puestoCobrador, puestoDueno))
+	m.HandleFunc("GET "+base+"/tecnicos-disponibles", s.personal(s.tecnicosDisponibles, puestoAdministrador, puestoCobrador))
 	m.HandleFunc("GET "+base+"/tipos-fallo", s.personal(s.tiposFallo, puestoAdministrador, puestoCobrador))
 	m.HandleFunc("GET "+base+"/clientes/{id}/reportes-abiertos", s.personal(s.reportesAbiertos, puestoAdministrador, puestoCobrador))
 	m.HandleFunc("POST "+base+"/reportes", s.personal(s.crearReporte, puestoAdministrador, puestoCobrador))
