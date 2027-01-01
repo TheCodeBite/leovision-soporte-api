@@ -4,7 +4,7 @@ Microservicio de técnicos, reportes (tickets) y contratos de LeovisionTV. Está
 
 ## Levantarlo en tu computadora
 
-1. **Crea las tablas** en tu base local. En DataGrip, con tu base local elegida, ejecuta completos y en orden `sql/001_soporte_tecnico.sql`, `sql/002_contratos.sql`, `sql/003_asignar_instalaciones.sql` y `sql/004_cobradores.sql`. Se pueden ejecutar más de una vez sin duplicar nada.
+1. **Crea las tablas** en tu base local. En DataGrip, con tu base local elegida, ejecuta completos y en orden `sql/001_soporte_tecnico.sql`, `sql/002_contratos.sql`, `sql/003_asignar_instalaciones.sql`, `sql/004_cobradores.sql`, `sql/005_cargos_y_pagos.sql` y `sql/006_ordenes_y_personal.sql`. Se pueden ejecutar más de una vez sin duplicar nada.
 2. **Instala Go 1.24 o más nuevo** (https://go.dev/dl). Compruébalo con `go version`.
 3. **Revisa el archivo `.env`.** Copia `.env.example` como `.env` y llena `TOKEN_KEY` (cópiala de `SECRET_KEY` en `TokenEncryptionUtil.java`) y `SESION_SECRETO` (32 caracteres al azar o más). `DB_NAME` debe ser el nombre de tu base local.
 4. **Arranca el servicio** desde esta carpeta:
@@ -50,7 +50,7 @@ Microservicio de técnicos, reportes (tickets) y contratos de LeovisionTV. Está
 - Por número, cualquiera consulta un ticket de su misma empresa, sin poder modificarlo si no le toca. Uno de otra empresa responde como si no existiera.
 - Los cerrados se filtran por fecha de cierre: del día 1 al último del mes actual si no se indica otra cosa. Los abiertos siempre salen todos.
 - Un reporte solo se asigna a un técnico activo que tenga esa colonia.
-- Estados: `PENDIENTE` → `ASIGNADO` → `TOMADO` → `ATENDIENDO` → `CERRADO`. No se pueden saltar pasos y cada uno guarda su hora.
+- Estados: `PENDIENTE` → `ASIGNADO` → `TOMADO` → `ATENDIENDO` → `CERRADO`. El técnico no puede saltar pasos y cada uno guarda su hora. El administrador puede resolver un reporte que ya tenga técnico.
 - Si el administrador cambia de técnico, el reporte vuelve a `ASIGNADO` y el cambio queda en `ticket_historial`.
 - La sesión del técnico dura 24 horas exactas. Si lo desactivas, deja de funcionar al momento.
 
@@ -60,6 +60,30 @@ Microservicio de técnicos, reportes (tickets) y contratos de LeovisionTV. Está
 - Con permiso, el cobrador elige técnico al levantar un reporte o contrato, entre los técnicos activos de su administrador. Después de guardar, solo el administrador lo cambia.
 - La baja es lógica: `cliente.activo = 1` significa dado de baja (0 = activo). En `tecnico` es al revés: 1 = activo. No se borra nada.
 - Quien está de baja no puede iniciar sesión y, si tenía una abierta, el servicio responde 423 y el panel la cierra.
+
+## Cargos adicionales y cobros
+
+- Tres cuentas separadas: **mensualidades** (tablas `pagos` e `historial`, las lleva `leovisionTV-API`), **instalaciones** y **servicios técnicos** (tablas `cargo` y `pago_adicional`, las lleva este servicio).
+- `cargo_instalacion` es el catálogo de cada empresa. `precio_servicio` guarda el precio de cada empresa para el catálogo global `tipo_fallo`, que no se modifica. Sin precio (NULL) no es lo mismo que gratis (0): sin precio no se puede cobrar.
+- El precio se copia en `cargo_detalle` al registrar el cargo. Cambiar el catálogo no altera lo anterior.
+- El servidor calcula los importes, en centavos enteros. El saldo y el estado de cada cargo los calcula la base.
+- Un reporte o contrato tiene un solo cargo (llave única). Cada pago lleva una `clave`: repetir la petición regresa el mismo pago.
+- La garantía conserva el precio original en `subtotal`, lo cubierto en `garantia_monto` y deja el total en 0.
+- Descuentos, ajustes y precios: administrador y dueño. Un cargo con pagos no se cancela ni pasa a garantía.
+- `tecnico.cobra` dice si el técnico puede recibir pagos en el domicilio. El administrador lo cambia desde Técnicos.
+- Cancelar un pago: lo pide quien cobró, su administrador o el dueño; solo el dueño lo aprueba. El pago nunca se borra, queda como `CANCELADO`, y la deuda regresa al cliente.
+- Reagendar mueve el mismo ticket de día (`ticket_reagenda`). "El fallo volvió" crea otro ticket unido al anterior (`ticket.ticket_padrefk`).
+- Un cargo fijo (`precio_servicio.fijo`) no lo quita el técnico; sí el administrador o el dueño.
+- Lo que cobra un técnico entra al corte de quien levantó la orden (`pago_adicional.corte_de`). Si la levantó el dueño o llegó por la página, al administrador del técnico.
+- Pasar personal a otro administrador queda anotado en `auditoria_financiera` (acción `migrar`), con quién y qué zonas.
+- Los reportes cerrados antes de la migración 005 no tienen cargo y se muestran como "Sin información".
+- `auditoria_financiera` guarda quién cambió precios, cargos, descuentos, garantías, pagos y cancelaciones.
+
+## Corte de caja
+
+- `GET /corte-caja` suma lo recibido en el periodo, por la fecha del pago y a nombre de quien lo recibió. No cuentan pendientes, garantías ni cancelados.
+- El cobrador solo ve lo suyo; el administrador, lo suyo y lo de sus cobradores y técnicos, incluidos los dados de baja; el dueño, toda su empresa o la estructura de un administrador. Pedir a alguien fuera de ese alcance responde 403.
+- Los gastos solo se restan cuando el corte incluye todas las categorías y todos los métodos.
 
 ## Contratos
 

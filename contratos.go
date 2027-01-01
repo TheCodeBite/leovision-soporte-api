@@ -59,6 +59,15 @@ type contrato struct {
 	Atendiendo  *time.Time `json:"atendiendo"`
 	Cerrado     *time.Time `json:"cerrado"`
 	Historial   []evento   `json:"historial,omitempty"`
+
+	// Costo de la instalación, aparte de la mensualidad. Estado vacío: todavía no se define.
+	Cobro struct {
+		Estado string `json:"estado"`
+		Total  dinero `json:"total"`
+		Saldo  dinero `json:"saldo"`
+		Fijo   bool   `json:"fijo"` // El técnico no lo puede cambiar por otro.
+	} `json:"cobro"`
+	Cargo *cargo `json:"cargo,omitempty"` // Con desglose y pagos, solo en el detalle.
 }
 
 // Cada pestaña de instalaciones agrupa uno o más estados.
@@ -76,18 +85,21 @@ const contratoAbierto = "k.estado NOT IN ('COMPLETADO','CANCELADO')"
 
 const tablasContrato = ` FROM solicitud_contrato k JOIN colonia c ON c.id = k.coloniafk
 	LEFT JOIN cliente p ON p.id = k.levantado_por LEFT JOIN cliente a ON a.id = k.atendido_por
-	LEFT JOIN tecnico t ON t.id_tecnico = k.tecnicofk LEFT JOIN tecnico ta ON ta.id_tecnico = k.alta_tecnicofk`
+	LEFT JOIN tecnico t ON t.id_tecnico = k.tecnicofk LEFT JOIN tecnico ta ON ta.id_tecnico = k.alta_tecnicofk
+	LEFT JOIN cargo g ON g.solicitudfk = k.id_solicitud`
 
 const consultaContrato = `SELECT k.id_solicitud, k.nombre, k.apellidos, k.telefono, c.id, c.comentario, k.direccion,
 	k.referencia, k.comentarios, k.plan_nombre, k.plan_precio, k.paquete_internetfk, k.estado, k.tecnicofk, CONCAT(t.nombre, ' ', t.apellidos),
 	CONCAT(p.nombre, ' ', p.apellidos), COALESCE(CONCAT(ta.nombre, ' ', ta.apellidos), CONCAT(a.nombre, ' ', a.apellidos)),
-	k.motivo_cancelacion, k.usuariofk, k.fecha_creacion, k.fecha_asignacion, k.fecha_tomado, k.fecha_atendiendo, k.fecha_cierre` + tablasContrato
+	k.motivo_cancelacion, k.usuariofk, k.fecha_creacion, k.fecha_asignacion, k.fecha_tomado, k.fecha_atendiendo, k.fecha_cierre,
+	COALESCE(g.estado, ''), COALESCE(g.total, 0), COALESCE(g.saldo, 0),
+	COALESCE((SELECT MAX(i.fijo) FROM cargo_detalle d JOIN cargo_instalacion i ON i.id_cargo_instalacion = d.cargo_instalacionfk WHERE d.cargofk = g.id_cargo), 1)` + tablasContrato
 
 func leerContrato(f interface{ Scan(...any) error }) (contrato, error) {
 	var k contrato
 	err := f.Scan(&k.ID, &k.Nombre, &k.Apellidos, &k.Telefono, &k.Colonia.ID, &k.Colonia.Nombre, &k.Direccion, &k.Referencia, &k.Comentarios,
 		&k.Plan, &k.Precio, &k.IDPaquete, &k.Estado, &k.IDTecnico, &k.Tecnico, &k.LevantadoP, &k.AtendidoPor, &k.Motivo, &k.IDUsuario,
-		&k.Creado, &k.Asignado, &k.Tomado, &k.Atendiendo, &k.Cerrado)
+		&k.Creado, &k.Asignado, &k.Tomado, &k.Atendiendo, &k.Cerrado, &k.Cobro.Estado, &k.Cobro.Total, &k.Cobro.Saldo, &k.Cobro.Fijo)
 	return k, err
 }
 
@@ -182,7 +194,30 @@ func (s *servidor) datosPublicos(_ http.ResponseWriter, r *http.Request) (any, e
 type datosContrato struct {
 	Nombre, Apellidos, Telefono, Direccion, Referencia, Comentarios string
 	IdTecnico, IdColonia, IdPaquete, IdPlan                         int64
+	Clave                                                           string // Repetir la petición con la misma clave no crea otro contrato.
+	Instalacion                                                     costoInstalacion
 	Sitio                                                           string // Campo trampa: una persona nunca lo ve ni lo llena.
+}
+
+// costoInstalacion llega al levantar el contrato o al dar de alta. Sin concepto, queda por definir.
+type costoInstalacion struct {
+	IdConcepto      int64
+	Descuento       dinero
+	MotivoDescuento string
+	Pago            *cobro
+}
+
+// aplicar registra el costo y, si lo hay, el pago. Regresa el pago para imprimir su comprobante.
+func (c costoInstalacion) aplicar(ctx context.Context, tx *sql.Tx, a actor, idContrato int64, ahora time.Time) (int64, error) {
+	if c.IdConcepto > 0 {
+		if _, err := ponerInstalacion(ctx, tx, a, idContrato, c.IdConcepto, descuento{c.Descuento, c.MotivoDescuento}, ahora); err != nil {
+			return 0, err
+		}
+	}
+	if c.Pago == nil || c.Pago.Monto == 0 {
+		return 0, nil
+	}
+	return cobrar(ctx, tx, a, *c.Pago, instalacion, 0, ahora, `g.solicitudfk = ?`, idContrato)
 }
 
 func largo(t string) int { return utf8.RuneCountInString(t) }
@@ -254,7 +289,8 @@ func (s *servidor) contratarPublico(w http.ResponseWriter, r *http.Request) (any
 	if repetidas > 0 {
 		return nil, fallo(http.StatusConflict, "Ya tenemos una solicitud con ese teléfono. Te llamaremos para agendar la instalación.")
 	}
-	id, err := s.guardarContrato(r.Context(), d, s.cfg.empresaPublica, nil)
+	d.Clave, d.Instalacion = "", costoInstalacion{} // El costo lo define el personal.
+	id, _, err := s.guardarContrato(r.Context(), d, s.cfg.empresaPublica, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -264,13 +300,13 @@ func (s *servidor) contratarPublico(w http.ResponseWriter, r *http.Request) (any
 
 // guardarContrato confirma que la colonia y el plan existan y sean de la empresa.
 // Sin empleado (nil), lo pidió el cliente desde la página.
-func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa int64, e *empleado) (int64, error) {
+func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa int64, e *empleado) (int64, int64, error) {
 	var levanto any
 	actor := "El cliente, desde la página"
 	if e != nil {
 		levanto, actor = e.ID, e.Nombre
 		if d.IdTecnico != 0 && !e.Asigna {
-			return 0, errPermiso
+			return 0, 0, errPermiso
 		}
 	}
 	var nombre sql.NullString
@@ -287,20 +323,20 @@ func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa
 			d.IdPaquete, empresa).Scan(&nombre, &precio)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fallo(http.StatusBadRequest, "Ese plan ya no está disponible. Elige otro.")
+		return 0, 0, fallo(http.StatusBadRequest, "Ese plan ya no está disponible. Elige otro.")
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var id int64
+	var id, idPago int64
 	ahora := s.ahora()
 	err = s.transaccion(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `INSERT INTO solicitud_contrato
 			(nombre, apellidos, telefono, coloniafk, direccion, referencia, comentarios, plan_publicofk, paquete_internetfk,
-			 plan_nombre, plan_precio, levantado_por, fk_idempresa, fecha_creacion)
-		SELECT ?, ?, ?, c.id, ?, ?, ?, ?, ?, ?, ?, ?, c.fk_idempresa, ? FROM colonia c WHERE c.id = ? AND c.fk_idempresa = ?`,
+			 plan_nombre, plan_precio, levantado_por, clave, fk_idempresa, fecha_creacion)
+		SELECT ?, ?, ?, c.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, c.fk_idempresa, ? FROM colonia c WHERE c.id = ? AND c.fk_idempresa = ?`,
 			d.Nombre, d.Apellidos, d.Telefono, textoOpcional(d.Direccion), d.Referencia, textoOpcional(d.Comentarios), idPlan, idPaquete,
-			nombre, precio, levanto, ahora, d.IdColonia, empresa)
+			nombre, precio, levanto, textoOpcional(d.Clave), ahora, d.IdColonia, empresa)
 		if err != nil {
 			return err
 		}
@@ -310,25 +346,36 @@ func (s *servidor) guardarContrato(ctx context.Context, d datosContrato, empresa
 		if id, err = res.LastInsertId(); err != nil {
 			return err
 		}
-		if err := anotarContrato(ctx, tx, id, "PENDIENTE", actor, nil, ahora); err != nil || e == nil || d.IdTecnico == 0 {
+		if err := anotarContrato(ctx, tx, id, "PENDIENTE", actor, nil, ahora); err != nil || e == nil {
+			return err
+		}
+		if idPago, err = d.Instalacion.aplicar(ctx, tx, e.actor(), id, ahora); err != nil || d.IdTecnico == 0 {
 			return err
 		}
 		return entregarContrato(ctx, tx, *e, id, d.IdTecnico, ahora)
 	})
-	return id, err
+	if duplicado(err) && e != nil && d.Clave != "" { // La misma petición llegó dos veces: se responde con el contrato que ya existe.
+		err = s.db.QueryRowContext(ctx, `SELECT k.id_solicitud, COALESCE((SELECT MIN(p.id_pago) FROM pago_adicional p WHERE p.solicitudfk = k.id_solicitud), 0)
+			FROM solicitud_contrato k WHERE k.clave = ? AND k.fk_idempresa = ? AND k.levantado_por = ?`, d.Clave, empresa, e.ID).Scan(&id, &idPago)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = fallo(http.StatusConflict, "Esa operación ya se usó. Cierra la ventana y vuelve a intentar.")
+		}
+	}
+	return id, idPago, err
 }
 
 // ---- Panel ----
 
 func (s *servidor) catalogosContrato(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
-	return s.catalogos(r, e.Empresa)
+	return s.catalogos(r, e.actor())
 }
 
 func (s *servidor) catalogosTecnico(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	return s.catalogos(r, t.Empresa)
+	return s.catalogos(r, t.actor())
 }
 
-func (s *servidor) catalogos(r *http.Request, empresa int64) (any, error) {
+func (s *servidor) catalogos(r *http.Request, a actor) (any, error) {
+	empresa := a.Empresa
 	colonias, err := s.coloniasEmpresa(r.Context(), empresa)
 	if err != nil {
 		return nil, err
@@ -350,7 +397,15 @@ func (s *servidor) catalogos(r *http.Request, empresa int64) (any, error) {
 		}
 		paquetes = append(paquetes, p)
 	}
-	return map[string]any{"colonias": colonias, "paquetes": paquetes, "modems": modems}, filas.Err()
+	if err := filas.Err(); err != nil {
+		return nil, err
+	}
+	instalaciones, err := s.conceptosInstalacion(r.Context(), empresa, true)
+	if err != nil {
+		return nil, err
+	}
+	metodos, err := s.metodosPago(r.Context())
+	return map[string]any{"colonias": colonias, "paquetes": paquetes, "modems": modems, "instalaciones": instalaciones, "metodos": metodos, "cobra": a.Cobra, "autoriza": a.Autoriza}, err
 }
 
 func (s *servidor) crearContrato(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -361,8 +416,11 @@ func (s *servidor) crearContrato(w http.ResponseWriter, r *http.Request, e emple
 	if err := d.validar(); err != nil {
 		return nil, err
 	}
-	id, err := s.guardarContrato(r.Context(), d, e.Empresa, &e)
-	return map[string]int64{"id": id}, err
+	if len(d.Clave) > 40 {
+		return nil, fallo(http.StatusBadRequest, "La información enviada no es válida.")
+	}
+	id, idPago, err := s.guardarContrato(r.Context(), d, e.Empresa, &e)
+	return map[string]int64{"id": id, "idPago": idPago}, err
 }
 
 func (s *servidor) listarContratos(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -476,7 +534,11 @@ func (s *servidor) detalleContrato(r *http.Request, a alcance) (any, error) {
 		}
 		k.Historial = append(k.Historial, ev)
 	}
-	return k, filas.Err()
+	if err := filas.Err(); err != nil {
+		return nil, err
+	}
+	k.Cargo, err = s.buscarCargo(r.Context(), `WHERE g.solicitudfk = ?`, id)
+	return k, err
 }
 
 var errSinContrato = fallo(http.StatusNotFound, "No encontramos ese contrato.")
@@ -573,16 +635,17 @@ func (s *servidor) fecha(t, campo string) (time.Time, error) {
 }
 
 func (s *servidor) completarContrato(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
-	return s.darDeAlta(w, r, alcanceContrato(e), e.Empresa, e.Nombre, e.ID, nil)
+	return s.darDeAlta(w, r, alcanceContrato(e), e.actor())
 }
 
 func (s *servidor) completarContratoTecnico(w http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	return s.darDeAlta(w, r, alcanceContratoTecnico(t), t.Empresa, t.Nombre, nil, t.ID)
+	return s.darDeAlta(w, r, alcanceContratoTecnico(t), t.actor())
 }
 
 // darDeAlta crea el cliente con los datos ya validados. Escribe las mismas columnas que "crear-usuario" de leovisionTV-API.
 // El administrador puede hacerlo en cualquier momento; el técnico, cuando ya está instalando.
-func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, empresa int64, actor string, idEmpleado, idTecnico any) (any, error) {
+func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, quien actor) (any, error) {
+	empresa, idEmpleado, idTecnico := quien.Empresa, quien.Empleado, quien.Tecnico
 	id, err := idRuta(r)
 	if err != nil {
 		return nil, err
@@ -592,6 +655,7 @@ func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, 
 		FechaAlta, FechaPago, Serie, Enlace string
 		IdModem                             int64
 		Adeudo                              float64
+		Mensualidad                         struct{ IdMetodo int64 } // Con método: también pagó su primer mes.
 	}
 	if err := leer(w, r, &d); err != nil {
 		return nil, err
@@ -611,6 +675,8 @@ func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, 
 	switch {
 	case d.IdPaquete <= 0:
 		return nil, fallo(http.StatusBadRequest, "Elige el plan que se instaló.")
+	case d.Mensualidad.IdMetodo > 0 && quien.Empleado == nil:
+		return nil, fallo(http.StatusForbidden, "La mensualidad la cobra un administrador o cobrador.")
 	case d.Adeudo < 0 || d.Adeudo > 1_000_000:
 		return nil, fallo(http.StatusBadRequest, "El saldo inicial no es válido.")
 	case largo(d.Serie) > 100 || largo(d.Enlace) > 255:
@@ -618,7 +684,7 @@ func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, 
 	case d.Enlace != "" && !strings.HasPrefix(d.Enlace, "https://"):
 		return nil, fallo(http.StatusBadRequest, "El enlace debe empezar con https://")
 	}
-	var idUsuario int64
+	var idUsuario, idPago int64
 	ahora := s.ahora()
 	err = s.transaccion(r.Context(), func(tx *sql.Tx) error {
 		ctx := r.Context()
@@ -683,9 +749,51 @@ func (s *servidor) darDeAlta(w http.ResponseWriter, r *http.Request, a alcance, 
 		if err != nil {
 			return err
 		}
-		return anotarContrato(ctx, tx, id, "COMPLETADO", actor, idTecnico, ahora)
+		// El costo de instalación y lo que ya haya pagado pasan al cliente recién creado.
+		if _, err := tx.ExecContext(ctx, `UPDATE cargo SET usuariofk = ? WHERE solicitudfk = ?`, idUsuario, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE pago_adicional SET usuariofk = ? WHERE solicitudfk = ?`, idUsuario, id); err != nil {
+			return err
+		}
+		if idPago, err = d.Instalacion.aplicar(ctx, tx, quien, id, ahora); err != nil {
+			return err
+		}
+		if d.Mensualidad.IdMetodo > 0 {
+			if err := primerMes(ctx, tx, quien, idUsuario, d.IdPaquete, precio.Int64, d.Mensualidad.IdMetodo, d.Adeudo, ahora); err != nil {
+				return err
+			}
+		}
+		return anotarContrato(ctx, tx, id, "COMPLETADO", quien.Nombre, idTecnico, ahora)
 	})
-	return map[string]int64{"idUsuario": idUsuario}, err
+	return map[string]int64{"idUsuario": idUsuario, "idPago": idPago}, err
+}
+
+// primerMes registra la mensualidad pagada al contratar, igual que "pagar-servicio" de leovisionTV-API:
+// va a "pagos" e "historial", nunca junto con la instalación. Si no debía nada, queda como saldo a favor.
+func primerMes(ctx context.Context, tx *sql.Tx, a actor, idUsuario, idPaquete, precio, idMetodo int64, adeudo float64, ahora time.Time) error {
+	if precio <= 0 {
+		return fallo(http.StatusBadRequest, "El plan elegido no tiene precio mensual.")
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO pagos (cancelacion_proceso, fk_metodo, monto, saldo_anterior, servicio_contratado_fk, fk_cliente, hora, concepto, fecha_pago)
+		SELECT 0, id_metodo_pago, ?, ?, ?, ?, ?, ?, ? FROM metodo_pago WHERE id_metodo_pago = ?`,
+		precio, adeudo, idPaquete, a.Empleado, ahora.Format("15:04:05"), "Primera mensualidad - "+ahora.Format("02/01/2006"), ahora.Format("2006-01-02"), idMetodo)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fallo(http.StatusBadRequest, "Elige el método de pago de la mensualidad.")
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO historial (fk_pago, fk_usuario) VALUES (?, ?)`, id, idUsuario); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE usuario u JOIN empresa e ON e.id_empresa = u.fk_idempresa
+		SET u.adeudo = ROUND(u.adeudo - ?, 2), u.estado_usuariofk = IF(? - ? <= 0, e.fk_estado_activo, e.fk_estado_adeudo) WHERE u.id_usuario = ?`, precio, adeudo, precio, idUsuario)
+	return err
 }
 
 func (s *servidor) cancelarContrato(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -706,7 +814,24 @@ func (s *servidor) cancelarContrato(w http.ResponseWriter, r *http.Request, e em
 		if _, _, err := bloquear(r.Context(), tx, id, alcanceContrato(e)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(r.Context(), `UPDATE solicitud_contrato SET estado = 'CANCELADO', motivo_cancelacion = ?, atendido_por = ?, fecha_cierre = ?
+		var idCargo int64
+		var pagado dinero
+		err := tx.QueryRowContext(r.Context(), `SELECT id_cargo, pagado FROM cargo WHERE solicitudfk = ? FOR UPDATE`, id).Scan(&idCargo, &pagado)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if pagado > 0 {
+			return fallo(http.StatusConflict, "El cliente ya pagó "+pagado.pesos()+" de la instalación. Primero pide la cancelación de ese pago; cuando el dueño la apruebe podrás cancelar el contrato.")
+		}
+		if idCargo > 0 {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE cargo SET fecha_cancelacion = ?, cancelo = ?, motivo_cancelacion = ? WHERE id_cargo = ?`, ahora, e.Nombre, d.Motivo, idCargo); err != nil {
+				return err
+			}
+			if err := auditar(r.Context(), tx, e.actor(), "cargo", idCargo, "cancelar", map[string]any{"motivo": d.Motivo, "contrato": id}, ahora); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(r.Context(), `UPDATE solicitud_contrato SET estado = 'CANCELADO', motivo_cancelacion = ?, atendido_por = ?, fecha_cierre = ?
 			WHERE id_solicitud = ?`, d.Motivo, e.ID, ahora, id)
 		if err != nil {
 			return err

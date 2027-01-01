@@ -47,6 +47,22 @@ type ticket struct {
 	Cerrado     *time.Time `json:"cerrado"`
 	Historial   []evento   `json:"historial,omitempty"`
 	Gestiona    bool       `json:"gestiona"` // Solo en el detalle: quien consulta puede asignarlo o avanzarlo.
+
+	// Solo en el detalle
+	Incidencias []string `json:"incidencias,omitempty"` // Lo que reportó el cliente. Vacío: desconoce la causa.
+	Hallazgos   []string `json:"hallazgos,omitempty"`   // Lo que encontró el técnico.
+	Diagnostico *string  `json:"diagnostico"`
+	Cargo       *cargo   `json:"cargo"`   // null y cerrado: es anterior a este módulo y no tiene información de cobro.
+	VeCobro     bool     `json:"veCobro"` // Quien consulta puede ver los importes.
+	IDCliente   int64    `json:"idCliente"`
+	creadoPor   int64
+
+	Padre     *int64  `json:"padre"`      // Ticket cerrado al que da seguimiento.
+	SinCosto  bool    `json:"sinCosto"`   // Mismo fallo que el anterior: lo reportado no se vuelve a cobrar.
+	Dia       *string `json:"programado"` // AAAA-MM-DD de la próxima visita, si se reagendó.
+	Horario   *string `json:"horario"`    // MANANA, TARDE o null = cualquier hora.
+	Reagendas int     `json:"reagendas"`
+	Hilo      []nodo  `json:"hilo,omitempty"` // Solo en el detalle: la orden original con sus visitas y seguimientos.
 }
 
 type evento struct {
@@ -56,12 +72,17 @@ type evento struct {
 	Fecha   time.Time `json:"fecha"`
 }
 
-const consultaTicket = `SELECT k.id_ticket, k.estado, f.descripcion, k.telefono_contacto, k.descripcion, k.solucion,
+// textoFallo junta las incidencias que reportó el cliente.
+const textoFallo = `COALESCE((SELECT GROUP_CONCAT(tf.descripcion ORDER BY ti.id SEPARATOR ', ') FROM ticket_incidencia ti JOIN tipo_fallo tf ON tf.id_tipo_fallo = ti.tipo_fallofk
+		WHERE ti.ticketfk = k.id_ticket AND ti.etapa = 'REPORTADA'), f.descripcion, 'El cliente desconoce la causa')`
+
+const consultaTicket = `SELECT k.id_ticket, k.estado, ` + textoFallo + `, k.telefono_contacto, k.descripcion, k.solucion,
 		CONCAT(u.nombre, ' ', u.apellido), u.direccion, u.referencia, u.url, i.sn, c.id, c.comentario,
 		CONCAT(p.nombre, ' ', p.apellidos), t.id_tecnico, CONCAT(t.nombre, ' ', t.apellidos),
-		k.fecha_creacion, k.fecha_asignacion, k.fecha_tomado, k.fecha_atendiendo, k.fecha_cierre
+		k.fecha_creacion, k.fecha_asignacion, k.fecha_tomado, k.fecha_atendiendo, k.fecha_cierre, k.diagnostico, k.usuariofk, k.creado_por,
+		k.ticket_padrefk, k.sin_costo, DATE_FORMAT(k.fecha_programada, '%Y-%m-%d'), k.horario_programado, (SELECT COUNT(*) FROM ticket_reagenda r WHERE r.ticketfk = k.id_ticket)
 	FROM ticket k
-	JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
+	LEFT JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
 	JOIN usuario u ON u.id_usuario = k.usuariofk
 	JOIN colonia c ON c.id = k.coloniafk
 	JOIN cliente p ON p.id = k.creado_por
@@ -72,7 +93,8 @@ func leerTicket(f interface{ Scan(...any) error }) (ticket, error) {
 	var k ticket
 	err := f.Scan(&k.ID, &k.Estado, &k.Fallo, &k.Telefono, &k.Descripcion, &k.Solucion, &k.Cliente, &k.Direccion, &k.Referencia,
 		&k.Mapa, &k.Serie, &k.Colonia.ID, &k.Colonia.Nombre, &k.CreadoPor, &k.IDTecnico, &k.Tecnico,
-		&k.Creado, &k.Asignado, &k.Tomado, &k.Atendiendo, &k.Cerrado)
+		&k.Creado, &k.Asignado, &k.Tomado, &k.Atendiendo, &k.Cerrado, &k.Diagnostico, &k.IDCliente, &k.creadoPor,
+		&k.Padre, &k.SinCosto, &k.Dia, &k.Horario, &k.Reagendas)
 	return k, err
 }
 
@@ -82,7 +104,11 @@ type alcance struct {
 	args  []any
 }
 
-func alcanceAdministrador(e empleado) alcance {
+// alcanceGestion: lo que puede asignar, reagendar y resolver. El administrador, en sus colonias; el dueño, en toda su empresa.
+func alcanceGestion(e empleado) alcance {
+	if e.Puesto == puestoDueno {
+		return alcance{`k.fk_idempresa = ?`, []any{e.Empresa}}
+	}
 	return alcance{`k.fk_idempresa = ? AND k.coloniafk IN (SELECT ac.coloniafk FROM administrador_colonia ac WHERE ac.clientefk = ?)`, []any{e.Empresa, e.ID}}
 }
 
@@ -95,7 +121,7 @@ func alcancePersonal(e empleado) alcance {
 	if e.Puesto == puestoCobrador {
 		return alcanceCobrador(e)
 	}
-	return alcanceAdministrador(e)
+	return alcanceGestion(e)
 }
 
 func alcanceTecnico(t tecnico) alcance { return alcance{`k.tecnicofk = ?`, []any{t.ID}} }
@@ -143,18 +169,18 @@ func (s *servidor) listarTickets(r *http.Request, a alcance, grupos map[string]s
 	}
 	if b := strings.TrimSpace(q.Get("buscar")); b != "" {
 		patron := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(b) + "%"
-		donde += ` AND (k.id_ticket = ? OR CONCAT(u.nombre, ' ', u.apellido) LIKE ? OR k.telefono_contacto LIKE ? OR f.descripcion LIKE ? OR CONCAT(t.nombre, ' ', t.apellidos) LIKE ?)`
+		donde += ` AND (k.id_ticket = ? OR CONCAT(u.nombre, ' ', u.apellido) LIKE ? OR k.telefono_contacto LIKE ? OR ` + textoFallo + ` LIKE ? OR CONCAT(t.nombre, ' ', t.apellidos) LIKE ?)`
 		numero, _ := strconv.ParseInt(strings.TrimLeft(b, "#0"), 10, 64)
 		args = append(args, numero, patron, patron, patron, patron)
 	}
 	var total int
 	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM ticket k
-		JOIN usuario u ON u.id_usuario = k.usuariofk JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
+		JOIN usuario u ON u.id_usuario = k.usuariofk LEFT JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
 		LEFT JOIN tecnico t ON t.id_tecnico = k.tecnicofk `+donde, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	// Lo abierto se atiende por antigüedad; lo finalizado se consulta del más reciente al más viejo.
-	orden := "ORDER BY k.fecha_creacion, k.id_ticket"
+	// Lo abierto se atiende por antigüedad, y lo que se reagendó para otro día va al final; lo finalizado, del más reciente al más viejo.
+	orden := "ORDER BY COALESCE(k.fecha_programada > '" + s.ahora().Format("2006-01-02") + "', 0), COALESCE(k.fecha_programada, DATE(k.fecha_creacion)), k.fecha_creacion, k.id_ticket"
 	if q.Get("grupo") == "finalizados" {
 		orden = "ORDER BY k.fecha_cierre DESC, k.id_ticket DESC"
 	}
@@ -177,36 +203,60 @@ func (s *servidor) listarTickets(r *http.Request, a alcance, grupos map[string]s
 
 // detalle busca un ticket por su número. Cualquiera puede consultarlo si es de su misma empresa;
 // "propio" indica sobre cuáles puede además trabajar.
-func (s *servidor) detalle(r *http.Request, empresa int64, propio alcance) (any, error) {
+func (s *servidor) detalle(r *http.Request, empresa int64, propio alcance) (ticket, error) {
+	var k ticket
 	id, err := idRuta(r)
 	if err != nil {
-		return nil, err
+		return k, err
 	}
-	k, err := leerTicket(s.db.QueryRowContext(r.Context(), consultaTicket+"WHERE k.id_ticket = ? AND k.fk_idempresa = ?", id, empresa))
+	k, err = leerTicket(s.db.QueryRowContext(r.Context(), consultaTicket+"WHERE k.id_ticket = ? AND k.fk_idempresa = ?", id, empresa))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fallo(http.StatusNotFound, fmt.Sprintf("No encontramos el ticket #%d en tu empresa.", id))
+		return k, fallo(http.StatusNotFound, fmt.Sprintf("No encontramos el ticket #%d en tu empresa.", id))
 	}
 	if err != nil {
-		return nil, err
+		return k, err
 	}
 	if err := s.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM ticket k WHERE k.id_ticket = ? AND "+propio.donde+")",
 		append([]any{id}, propio.args...)...).Scan(&k.Gestiona); err != nil {
-		return nil, err
+		return k, err
 	}
 	filas, err := s.db.QueryContext(r.Context(), `SELECT h.estado, h.actor, CONCAT(t.nombre, ' ', t.apellidos), h.fecha
 		FROM ticket_historial h LEFT JOIN tecnico t ON t.id_tecnico = h.tecnicofk WHERE h.ticketfk = ? ORDER BY h.id`, id)
 	if err != nil {
-		return nil, err
+		return k, err
 	}
 	defer filas.Close()
 	for filas.Next() {
 		var ev evento
 		if err := filas.Scan(&ev.Estado, &ev.Actor, &ev.Tecnico, &ev.Fecha); err != nil {
-			return nil, err
+			return k, err
 		}
 		k.Historial = append(k.Historial, ev)
 	}
-	return k, filas.Err()
+	if err := filas.Err(); err != nil {
+		return k, err
+	}
+	inc, err := s.db.QueryContext(r.Context(), `SELECT i.etapa, f.descripcion FROM ticket_incidencia i JOIN tipo_fallo f ON f.id_tipo_fallo = i.tipo_fallofk WHERE i.ticketfk = ? ORDER BY i.id`, id)
+	if err != nil {
+		return k, err
+	}
+	defer inc.Close()
+	for inc.Next() {
+		var etapa, nombre string
+		if err := inc.Scan(&etapa, &nombre); err != nil {
+			return k, err
+		}
+		if etapa == "REPORTADA" {
+			k.Incidencias = append(k.Incidencias, nombre)
+		} else {
+			k.Hallazgos = append(k.Hallazgos, nombre)
+		}
+	}
+	if err := inc.Err(); err != nil {
+		return k, err
+	}
+	k.Hilo, err = s.hilo(r.Context(), id)
+	return k, err
 }
 
 type conteoColonia struct {
@@ -267,6 +317,9 @@ func (s *servidor) resumenPersonal(_ http.ResponseWriter, r *http.Request, e emp
 			`SELECT coloniafk FROM cliente_colonias WHERE clientefk = ? UNION SELECT coloniafk FROM ticket WHERE creado_por = ?`,
 			`k.fk_idempresa = ? AND k.creado_por = ?`, e.ID, e.ID, e.Empresa, e.ID)
 	}
+	if e.Puesto == puestoDueno {
+		return s.resumir(r, gruposAdministrador, `SELECT id AS coloniafk FROM colonia WHERE fk_idempresa = ?`, `k.fk_idempresa = ?`, e.Empresa, e.Empresa)
+	}
 	return s.resumir(r, gruposAdministrador,
 		`SELECT DISTINCT coloniafk FROM administrador_colonia WHERE clientefk = ?`, `k.fk_idempresa = ?`, e.ID, e.Empresa)
 }
@@ -286,32 +339,16 @@ func (s *servidor) reportesTecnico(_ http.ResponseWriter, r *http.Request, t tec
 }
 
 func (s *servidor) detallePersonal(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
-	propio := alcanceAdministrador(e)
-	if e.Puesto != puestoAdministrador {
-		propio.donde = "FALSE AND " + propio.donde // Cobrador y dueño solo consultan.
-	}
-	return s.detalle(r, e.Empresa, propio)
+	return s.fichaPersonal(r, e)
 }
 
 func (s *servidor) detalleTecnico(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	return s.detalle(r, t.Empresa, alcanceTecnico(t))
+	return s.fichaTecnicoTicket(r, t)
 }
 
-func (s *servidor) tiposFallo(_ http.ResponseWriter, r *http.Request, _ empleado) (any, error) {
-	filas, err := s.db.QueryContext(r.Context(), `SELECT id_tipo_fallo, descripcion FROM tipo_fallo WHERE activo = 1 ORDER BY id_tipo_fallo`)
-	if err != nil {
-		return nil, err
-	}
-	defer filas.Close()
-	lista := []colonia{}
-	for filas.Next() {
-		var f colonia // Misma forma: id y nombre.
-		if err := filas.Scan(&f.ID, &f.Nombre); err != nil {
-			return nil, err
-		}
-		lista = append(lista, f)
-	}
-	return lista, filas.Err()
+// tiposFallo: el catálogo con el precio de la empresa, para decirle al cliente cuánto cuesta y cobrarle ahí mismo.
+func (s *servidor) tiposFallo(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	return s.servicios(r.Context(), e.Empresa)
 }
 
 // condicionCliente limita los clientes a las colonias del cobrador o del administrador.
@@ -356,8 +393,8 @@ func (s *servidor) reportesAbiertos(_ http.ResponseWriter, r *http.Request, e em
 	if err != nil {
 		return nil, err
 	}
-	filas, err := s.db.QueryContext(r.Context(), `SELECT k.id_ticket, k.estado, f.descripcion, k.fecha_creacion
-		FROM ticket k JOIN usuario u ON u.id_usuario = k.usuariofk JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
+	filas, err := s.db.QueryContext(r.Context(), `SELECT k.id_ticket, k.estado, `+textoFallo+`, k.fecha_creacion
+		FROM ticket k JOIN usuario u ON u.id_usuario = k.usuariofk LEFT JOIN tipo_fallo f ON f.id_tipo_fallo = k.tipo_fallofk
 		WHERE `+condicionCliente(e)+` AND k.estado <> 'CERRADO' ORDER BY k.id_ticket`, id, e.Empresa, e.ID)
 	if err != nil {
 		return nil, err
@@ -390,6 +427,11 @@ func textoOpcional(t string) any {
 func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
 	var d struct {
 		IdUsuario, IdTipoFallo, IdTecnico int64
+		IdPadre                           int64  // Ticket cerrado al que da seguimiento.
+		SinCosto                          bool   // Es el mismo fallo de ese ticket: no se vuelve a cobrar.
+		Pago                              *cobro // Lo que dejó pagado en oficina.
+		IdsFallo                          []int64
+		DesconoceFallo                    bool // El cliente no sabe qué falla: es válido y no es lo mismo que olvidar elegir.
 		Telefono, Descripcion             string
 	}
 	if err := leer(w, r, &d); err != nil {
@@ -405,22 +447,80 @@ func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e emplea
 	if d.IdTecnico != 0 && !e.Asigna {
 		return nil, errPermiso
 	}
+	if d.IdTipoFallo > 0 {
+		d.IdsFallo = append(d.IdsFallo, d.IdTipoFallo)
+	}
+	fallos := unicos(d.IdsFallo)
+	switch {
+	case len(fallos) == 0 && !d.DesconoceFallo:
+		return nil, fallo(http.StatusBadRequest, "Elige qué falla, o marca que el cliente no sabe la causa.")
+	case len(fallos) > 0 && d.DesconoceFallo:
+		return nil, fallo(http.StatusBadRequest, "Elige las fallas o marca que el cliente no sabe la causa, no las dos cosas.")
+	case len(fallos) > 8:
+		return nil, fallo(http.StatusBadRequest, "Elige como máximo 8 fallas.")
+	}
+	paga := d.Pago != nil && d.Pago.Monto != 0
+	switch {
+	case d.SinCosto && d.IdPadre == 0:
+		return nil, fallo(http.StatusBadRequest, "Solo un seguimiento se levanta sin costo.")
+	case d.SinCosto && paga:
+		return nil, fallo(http.StatusBadRequest, "Si es el mismo fallo no se cobra otra vez. Quita el pago o márcalo con costo.")
+	case paga && len(fallos) == 0:
+		return nil, fallo(http.StatusBadRequest, "Para cobrar ahora, elige qué se va a hacer.")
+	}
+	var primero any
+	if len(fallos) > 0 {
+		primero = fallos[0]
+	}
 	ahora := s.ahora()
-	var id int64
+	var id, idPago int64
+	// Si la misma petición llega dos veces, se responde con el ticket que ya se pagó.
+	repetido := func() (bool, error) {
+		if !paga {
+			return false, nil
+		}
+		err := s.db.QueryRowContext(r.Context(), `SELECT g.ticketfk, p.id_pago FROM pago_adicional p JOIN pago_adicional_cargo z ON z.pagofk = p.id_pago JOIN cargo g ON g.id_cargo = z.cargofk
+			WHERE p.clave = ? AND p.recibido_por = ? AND g.ticketfk IS NOT NULL LIMIT 1`, strings.TrimSpace(d.Pago.Clave), e.ID).Scan(&id, &idPago)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	if si, err := repetido(); si || err != nil {
+		return map[string]any{"id": id, "creado": ahora, "idPago": idPago}, err
+	}
 	err := s.transaccion(r.Context(), func(tx *sql.Tx) error {
+		if err := revisarPadre(r.Context(), tx, e, d.IdPadre, d.IdUsuario); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(r.Context(), `INSERT INTO ticket
-				(usuariofk, coloniafk, fk_idempresa, tipo_fallofk, telefono_contacto, descripcion, estado, creado_por, fecha_creacion)
-			SELECT u.id_usuario, u.coloniafk, u.fk_idempresa, f.id_tipo_fallo, ?, ?, 'PENDIENTE', ?, ?
-			FROM usuario u JOIN tipo_fallo f ON f.id_tipo_fallo = ? AND f.activo = 1 WHERE `+condicionCliente(e),
-			telefono, textoOpcional(d.Descripcion), e.ID, ahora, d.IdTipoFallo, d.IdUsuario, e.Empresa, e.ID)
+				(usuariofk, coloniafk, fk_idempresa, ticket_padrefk, sin_costo, tipo_fallofk, telefono_contacto, descripcion, estado, creado_por, fecha_creacion)
+			SELECT u.id_usuario, u.coloniafk, u.fk_idempresa, NULLIF(?, 0), ?, (SELECT f.id_tipo_fallo FROM tipo_fallo f WHERE f.id_tipo_fallo = ?), ?, ?, 'PENDIENTE', ?, ?
+			FROM usuario u WHERE `+condicionCliente(e),
+			d.IdPadre, d.SinCosto, primero, telefono, textoOpcional(d.Descripcion), e.ID, ahora, d.IdUsuario, e.Empresa, e.ID)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return fallo(http.StatusBadRequest, "Elige un tipo de fallo y un cliente de tus colonias.")
+			return fallo(http.StatusBadRequest, "Elige un cliente de tus colonias.")
 		}
 		if id, err = res.LastInsertId(); err != nil {
 			return err
+		}
+		if err := anotarFallos(r.Context(), tx, id, "REPORTADA", fallos); err != nil {
+			return err
+		}
+		if d.SinCosto && !e.actor().Autoriza {
+			if f, err := fijosReportados(r.Context(), tx, id, e.Empresa); err != nil {
+				return err
+			} else if len(f) > 0 {
+				return fallo(http.StatusForbidden, "“"+f[0].Nombre+"” siempre se cobra. Solo tu administrador lo puede dejar sin costo.")
+			}
+		}
+		if paga {
+			if idPago, err = cobrarOrden(r.Context(), tx, e.actor(), id, *d.Pago, ahora); err != nil {
+				return err
+			}
 		}
 		if err := anotar(r.Context(), tx, id, "PENDIENTE", e.Nombre, nil, ahora); err != nil || d.IdTecnico == 0 {
 			return err
@@ -431,7 +531,12 @@ func (s *servidor) crearReporte(w http.ResponseWriter, r *http.Request, e emplea
 		}
 		return entregarTicket(r.Context(), tx, e, id, d.IdTecnico, idColonia, ahora)
 	})
-	return map[string]any{"id": id, "creado": ahora}, err
+	if duplicado(err) || errors.Is(err, errRepetido) {
+		if si, otro := repetido(); si {
+			err = otro
+		}
+	}
+	return map[string]any{"id": id, "creado": ahora, "idPago": idPago}, err
 }
 
 func (s *servidor) asignarReporte(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -448,7 +553,7 @@ func (s *servidor) asignarReporte(w http.ResponseWriter, r *http.Request, e empl
 		var estado string
 		var idColonia int64
 		var actual sql.NullInt64
-		a := alcanceAdministrador(e)
+		a := alcanceGestion(e)
 		err := tx.QueryRowContext(r.Context(), `SELECT k.estado, k.coloniafk, k.tecnicofk FROM ticket k WHERE k.id_ticket = ? AND `+a.donde+` FOR UPDATE`,
 			append([]any{id}, a.args...)...).Scan(&estado, &idColonia, &actual)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -483,35 +588,23 @@ func entregarTicket(ctx context.Context, tx *sql.Tx, e empleado, id, idTecnico, 
 }
 
 func (s *servidor) tomarReporte(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	return s.avanzar(r, t, "ASIGNADO", "TOMADO", "fecha_tomado", nil)
+	return s.avanzar(r, t, "ASIGNADO", "TOMADO", "fecha_tomado")
 }
 
 func (s *servidor) atenderReporte(_ http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	return s.avanzar(r, t, "TOMADO", "ATENDIENDO", "fecha_atendiendo", nil)
-}
-
-func (s *servidor) cerrarReporte(w http.ResponseWriter, r *http.Request, t tecnico) (any, error) {
-	var d struct{ Solucion string }
-	if err := leer(w, r, &d); err != nil {
-		return nil, err
-	}
-	d.Solucion = strings.TrimSpace(d.Solucion)
-	if n := utf8.RuneCountInString(d.Solucion); n < 10 || n > 2000 {
-		return nil, fallo(http.StatusBadRequest, "Describe qué hiciste para resolverlo (mínimo 10 caracteres).")
-	}
-	return s.avanzar(r, t, "ATENDIENDO", "CERRADO", "fecha_cierre", d.Solucion)
+	return s.avanzar(r, t, "TOMADO", "ATENDIENDO", "fecha_atendiendo")
 }
 
 // avanzar mueve el ticket un paso. La condición del estado anterior evita saltos y dobles clics.
-func (s *servidor) avanzar(r *http.Request, t tecnico, desde, hasta, columna string, solucion any) (any, error) {
+func (s *servidor) avanzar(r *http.Request, t tecnico, desde, hasta, columna string) (any, error) {
 	id, err := idRuta(r)
 	if err != nil {
 		return nil, err
 	}
 	ahora := s.ahora()
 	return s.ok(s.transaccion(r.Context(), func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(r.Context(), fmt.Sprintf(`UPDATE ticket SET estado = ?, %s = ?, solucion = COALESCE(?, solucion)
-			WHERE id_ticket = ? AND tecnicofk = ? AND estado = ?`, columna), hasta, ahora, solucion, id, t.ID, desde)
+		res, err := tx.ExecContext(r.Context(), fmt.Sprintf(`UPDATE ticket SET estado = ?, %s = ?
+			WHERE id_ticket = ? AND tecnicofk = ? AND estado = ?`, columna), hasta, ahora, id, t.ID, desde)
 		if err != nil {
 			return err
 		}
@@ -531,7 +624,8 @@ func anotar(ctx context.Context, tx *sql.Tx, id int64, estado, actor string, idT
 func (s *servidor) ok(err error) (any, error) { return map[string]bool{"ok": true}, err }
 
 func (s *servidor) transaccion(ctx context.Context, f func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// READ COMMITTED: después de apartar una fila, se lee lo último que se guardó.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -26,10 +28,15 @@ type fichaTecnico struct {
 	Apellidos  string     `json:"apellidos"`
 	Telefono   string     `json:"telefono"`
 	Activo     bool       `json:"activo"`
+	Cobra      bool       `json:"cobra"`
 	Abiertos   int        `json:"abiertos"`
 	Instalar   int        `json:"instalaciones"`
 	Relaciones []relacion `json:"relaciones"`
+	Jefe       colonia    `json:"administrador"` // id y nombre
 }
+
+// tecnicoPropio: los del administrador; el dueño manda sobre los de toda su empresa. Recibe: jefe, jefe, empresa.
+const tecnicoPropio = `(administrador_fk = ? OR ? = -1) AND fk_idempresa = ?`
 
 // normalizarTelefono deja solo los 10 dígitos nacionales; regresa "" si no es válido.
 func normalizarTelefono(t string) string {
@@ -57,15 +64,15 @@ func duplicado(err error) bool {
 }
 
 func (s *servidor) listarTecnicos(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
-	filas, err := s.db.QueryContext(r.Context(), `SELECT t.id_tecnico, t.nombre, t.apellidos, t.telefono, t.activo,
+	filas, err := s.db.QueryContext(r.Context(), `SELECT t.id_tecnico, t.nombre, t.apellidos, t.telefono, t.activo, t.cobra,
 			(SELECT COUNT(*) FROM ticket k WHERE k.tecnicofk = t.id_tecnico AND k.estado IN ('ASIGNADO','TOMADO','ATENDIENDO')),
 			(SELECT COUNT(*) FROM solicitud_contrato k WHERE k.tecnicofk = t.id_tecnico AND `+contratoAbierto+`),
-			tc.id, c.id, c.comentario
-		FROM tecnico t
+			tc.id, c.id, c.comentario, p.id, CONCAT(p.nombre, ' ', p.apellidos)
+		FROM tecnico t JOIN cliente p ON p.id = t.administrador_fk
 		LEFT JOIN tecnico_colonia tc ON tc.tecnicofk = t.id_tecnico
 		LEFT JOIN colonia c ON c.id = tc.coloniafk
-		WHERE t.administrador_fk = ? AND t.fk_idempresa = ?
-		ORDER BY t.activo DESC, t.nombre, t.apellidos, t.id_tecnico, c.comentario`, e.ID, e.Empresa)
+		WHERE (t.administrador_fk = ? OR ? = -1) AND t.fk_idempresa = ?
+		ORDER BY t.activo DESC, t.nombre, t.apellidos, t.id_tecnico, c.comentario`, e.Jefe, e.Jefe, e.Empresa)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +82,7 @@ func (s *servidor) listarTecnicos(_ http.ResponseWriter, r *http.Request, e empl
 		t := &fichaTecnico{Relaciones: []relacion{}}
 		var idRel, idCol sql.NullInt64
 		var nombreCol sql.NullString
-		if err := filas.Scan(&t.ID, &t.Nombre, &t.Apellidos, &t.Telefono, &t.Activo, &t.Abiertos, &t.Instalar, &idRel, &idCol, &nombreCol); err != nil {
+		if err := filas.Scan(&t.ID, &t.Nombre, &t.Apellidos, &t.Telefono, &t.Activo, &t.Cobra, &t.Abiertos, &t.Instalar, &idRel, &idCol, &nombreCol, &t.Jefe.ID, &t.Jefe.Nombre); err != nil {
 			return nil, err
 		}
 		if n := len(lista); n > 0 && lista[n-1].ID == t.ID {
@@ -92,7 +99,8 @@ func (s *servidor) listarTecnicos(_ http.ResponseWriter, r *http.Request, e empl
 
 type datosTecnico struct {
 	Nombre, Apellidos, Telefono, Contrasena string
-	Activo                                  *bool
+	Activo, Cobra                           *bool
+	IdAdministrador                         int64 // Solo lo usa el dueño: a quién le toca este técnico.
 }
 
 func (d *datosTecnico) validar(exigirClave bool) error {
@@ -123,6 +131,13 @@ func (s *servidor) crearTecnico(w http.ResponseWriter, r *http.Request, e emplea
 	if err := d.validar(true); err != nil {
 		return nil, err
 	}
+	jefe, err := s.jefeDe(r.Context(), e, d.IdAdministrador)
+	if err != nil {
+		return nil, err
+	}
+	if jefe == 0 {
+		return nil, fallo(http.StatusBadRequest, "Elige a qué administrador pertenece.")
+	}
 	hash, err := cifrarContrasena(d.Contrasena)
 	if err != nil {
 		return nil, err
@@ -130,7 +145,7 @@ func (s *servidor) crearTecnico(w http.ResponseWriter, r *http.Request, e emplea
 	res, err := s.db.ExecContext(r.Context(), `INSERT INTO tecnico
 			(nombre, apellidos, telefono, contrasena, activo, puestofk, administrador_fk, fk_idempresa, fecha_creacion)
 		SELECT ?, ?, ?, ?, ?, p.id, ?, ?, ? FROM puesto p WHERE p.descripcion = 'Tecnico' ORDER BY p.id LIMIT 1`,
-		d.Nombre, d.Apellidos, d.Telefono, hash, *d.Activo, e.ID, e.Empresa, s.ahora())
+		d.Nombre, d.Apellidos, d.Telefono, hash, *d.Activo, jefe, e.Empresa, s.ahora())
 	if duplicado(err) {
 		return nil, errTelefono
 	}
@@ -142,6 +157,22 @@ func (s *servidor) crearTecnico(w http.ResponseWriter, r *http.Request, e emplea
 	}
 	id, err := res.LastInsertId()
 	return map[string]int64{"id": id}, err
+}
+
+// jefeDe: el administrador siempre se queda con sus técnicos; el dueño elige a uno activo de su empresa (0 = no eligió).
+func (s *servidor) jefeDe(ctx context.Context, e empleado, elegido int64) (int64, error) {
+	if e.Puesto != puestoDueno {
+		return e.ID, nil
+	}
+	if elegido == 0 {
+		return 0, nil
+	}
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cliente WHERE id = ? AND puestofk = 1 AND fk_idempresa = ? AND COALESCE(activo, 0) <> 1)`, elegido, e.Empresa).Scan(&ok)
+	if err == nil && !ok {
+		err = fallo(http.StatusBadRequest, "Ese administrador no está activo en tu empresa.")
+	}
+	return elegido, err
 }
 
 func (s *servidor) editarTecnico(w http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -156,16 +187,20 @@ func (s *servidor) editarTecnico(w http.ResponseWriter, r *http.Request, e emple
 	if err := d.validar(false); err != nil {
 		return nil, err
 	}
+	jefe, err := s.jefeDe(r.Context(), e, d.IdAdministrador)
+	if err != nil {
+		return nil, err
+	}
 	hash := ""
 	if d.Contrasena != "" {
 		if hash, err = cifrarContrasena(d.Contrasena); err != nil {
 			return nil, err
 		}
 	}
-	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET nombre = ?, apellidos = ?, telefono = ?, activo = COALESCE(?, activo),
-			contrasena = IF(? = '', contrasena, ?)
-		WHERE id_tecnico = ? AND administrador_fk = ? AND fk_idempresa = ?`,
-		d.Nombre, d.Apellidos, d.Telefono, d.Activo, hash, hash, id, e.ID, e.Empresa)
+	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET nombre = ?, apellidos = ?, telefono = ?, activo = COALESCE(?, activo), cobra = COALESCE(?, cobra),
+			contrasena = IF(? = '', contrasena, ?), administrador_fk = COALESCE(NULLIF(?, 0), administrador_fk)
+		WHERE id_tecnico = ? AND `+tecnicoPropio,
+		d.Nombre, d.Apellidos, d.Telefono, d.Activo, d.Cobra, hash, hash, jefe, id, e.Jefe, e.Jefe, e.Empresa)
 	if duplicado(err) {
 		return nil, errTelefono
 	}
@@ -182,10 +217,15 @@ func confirmar(res sql.Result, err error, noExiste string) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// coloniasAdministrador: las suyas. El dueño consulta las de un administrador con ?administrador=.
 func (s *servidor) coloniasAdministrador(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
+	quien := e.ID
+	if e.Puesto == puestoDueno {
+		quien, _ = strconv.ParseInt(r.URL.Query().Get("administrador"), 10, 64)
+	}
 	filas, err := s.db.QueryContext(r.Context(), `SELECT DISTINCT c.id, c.comentario
 		FROM administrador_colonia ac JOIN colonia c ON c.id = ac.coloniafk
-		WHERE ac.clientefk = ? AND c.fk_idempresa = ? ORDER BY c.comentario`, e.ID, e.Empresa)
+		WHERE ac.clientefk = ? AND c.fk_idempresa = ? ORDER BY c.comentario`, quien, e.Empresa)
 	if err != nil {
 		return nil, err
 	}
@@ -209,13 +249,13 @@ func (s *servidor) crearRelacion(w http.ResponseWriter, r *http.Request, e emple
 	}
 	res, err := s.db.ExecContext(r.Context(), `INSERT INTO tecnico_colonia (tecnicofk, coloniafk, fecha_asignacion)
 		SELECT t.id_tecnico, c.id, ? FROM tecnico t JOIN colonia c ON c.fk_idempresa = t.fk_idempresa
-		WHERE t.id_tecnico = ? AND t.administrador_fk = ? AND t.fk_idempresa = ? AND c.id = ?
-		  AND EXISTS (SELECT 1 FROM administrador_colonia ac WHERE ac.clientefk = ? AND ac.coloniafk = c.id)`,
-		s.ahora(), d.IdTecnico, e.ID, e.Empresa, d.IdColonia, e.ID)
+		WHERE t.id_tecnico = ? AND (t.administrador_fk = ? OR ? = -1) AND t.fk_idempresa = ? AND c.id = ?
+		  AND EXISTS (SELECT 1 FROM administrador_colonia ac WHERE ac.clientefk = t.administrador_fk AND ac.coloniafk = c.id)`,
+		s.ahora(), d.IdTecnico, e.Jefe, e.Jefe, e.Empresa, d.IdColonia)
 	if duplicado(err) {
 		return nil, fallo(http.StatusConflict, "Ese técnico ya tiene asignada esa colonia.")
 	}
-	return confirmar(res, err, "Solo puedes asignar tus propias colonias a tus técnicos.")
+	return confirmar(res, err, "Solo se le asignan colonias que tenga su administrador.")
 }
 
 func (s *servidor) eliminarRelacion(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -224,6 +264,6 @@ func (s *servidor) eliminarRelacion(_ http.ResponseWriter, r *http.Request, e em
 		return nil, err
 	}
 	res, err := s.db.ExecContext(r.Context(), `DELETE tc FROM tecnico_colonia tc JOIN tecnico t ON t.id_tecnico = tc.tecnicofk
-		WHERE tc.id = ? AND t.administrador_fk = ? AND t.fk_idempresa = ?`, id, e.ID, e.Empresa)
+		WHERE tc.id = ? AND (t.administrador_fk = ? OR ? = -1) AND t.fk_idempresa = ?`, id, e.Jefe, e.Jefe, e.Empresa)
 	return confirmar(res, err, "Esa relación ya no existe.")
 }

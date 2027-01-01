@@ -26,7 +26,7 @@ const cobradorPropio = `id = ? AND puestofk = 2 AND administrador_fk = ? AND fk_
 
 // miCuenta confirma que la sesión sigue vigente y si puede asignar técnicos.
 func (s *servidor) miCuenta(_ http.ResponseWriter, _ *http.Request, e empleado) (any, error) {
-	return map[string]bool{"asignaTecnico": e.Asigna}, nil
+	return map[string]bool{"asignaTecnico": e.Asigna, "editaCargos": e.EditaCargos}, nil
 }
 
 func (s *servidor) listarCobradores(_ http.ResponseWriter, r *http.Request, e empleado) (any, error) {
@@ -134,8 +134,7 @@ func (s *servidor) estadoTecnico(w http.ResponseWriter, r *http.Request, e emple
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET activo = ? WHERE id_tecnico = ? AND administrador_fk = ? AND fk_idempresa = ?`,
-		activo, id, e.ID, e.Empresa)
+	res, err := s.db.ExecContext(r.Context(), `UPDATE tecnico SET activo = ? WHERE id_tecnico = ? AND `+tecnicoPropio, activo, id, e.Jefe, e.Jefe, e.Empresa)
 	return confirmar(res, err, "No encontramos ese técnico.")
 }
 
@@ -147,7 +146,7 @@ func (s *servidor) tecnicosDisponibles(_ http.ResponseWriter, r *http.Request, e
 	if !e.Asigna {
 		return nil, errPermiso
 	}
-	donde, args := "", []any{e.Jefe, e.Empresa}
+	donde, args := "", []any{e.Jefe, e.Jefe, e.Jefe, e.Empresa}
 	if c := r.URL.Query().Get("cliente"); c != "" {
 		donde = ` AND t.id_tecnico IN (SELECT z.tecnicofk FROM tecnico_colonia z JOIN usuario u ON u.coloniafk = z.coloniafk
 			WHERE u.id_usuario = ? AND u.fk_idempresa = ?)`
@@ -155,9 +154,9 @@ func (s *servidor) tecnicosDisponibles(_ http.ResponseWriter, r *http.Request, e
 	}
 	filas, err := s.db.QueryContext(r.Context(), `SELECT t.id_tecnico, CONCAT(t.nombre, ' ', t.apellidos),
 			(SELECT COUNT(*) FROM ticket k WHERE k.tecnicofk = t.id_tecnico AND k.estado IN ('ASIGNADO','TOMADO','ATENDIENDO'))
-			+ (SELECT COUNT(*) FROM solicitud_contrato k WHERE k.tecnicofk = t.id_tecnico AND `+contratoAbierto+`), tc.coloniafk
-		FROM tecnico t LEFT JOIN tecnico_colonia tc ON tc.tecnicofk = t.id_tecnico
-		WHERE t.activo = 1 AND t.administrador_fk = ? AND t.fk_idempresa = ?`+donde+`
+			+ (SELECT COUNT(*) FROM solicitud_contrato k WHERE k.tecnicofk = t.id_tecnico AND `+contratoAbierto+`), tc.coloniafk, IF(? = -1, CONCAT(p.nombre, ' ', p.apellidos), NULL)
+		FROM tecnico t JOIN cliente p ON p.id = t.administrador_fk LEFT JOIN tecnico_colonia tc ON tc.tecnicofk = t.id_tecnico
+		WHERE t.activo = 1 AND (t.administrador_fk = ? OR ? = -1) AND t.fk_idempresa = ?`+donde+`
 		ORDER BY 3, 2, 1`, args...)
 	if err != nil {
 		return nil, err
@@ -168,12 +167,13 @@ func (s *servidor) tecnicosDisponibles(_ http.ResponseWriter, r *http.Request, e
 		Nombre   string  `json:"nombre"`
 		Abiertos int     `json:"abiertos"`
 		Colonias []int64 `json:"colonias"`
+		Jefe     *string `json:"administrador"` // Solo lo recibe el dueño, que ve a los de todos.
 	}
 	lista := []*opcion{}
 	for filas.Next() {
 		o := &opcion{Colonias: []int64{}}
 		var col sql.NullInt64
-		if err := filas.Scan(&o.ID, &o.Nombre, &o.Abiertos, &col); err != nil {
+		if err := filas.Scan(&o.ID, &o.Nombre, &o.Abiertos, &col, &o.Jefe); err != nil {
 			return nil, err
 		}
 		if n := len(lista); n > 0 && lista[n-1].ID == o.ID {
@@ -188,11 +188,11 @@ func (s *servidor) tecnicosDisponibles(_ http.ResponseWriter, r *http.Request, e
 	return lista, filas.Err()
 }
 
-// tecnicoApto: activo, del mismo administrador y, si se indica una colonia, que la atienda.
+// tecnicoApto: activo, del mismo administrador (el dueño, de cualquiera de su empresa) y, si se indica una colonia, que la atienda.
 func tecnicoApto(ctx context.Context, tx *sql.Tx, e empleado, idTecnico, idColonia int64) (bool, error) {
 	var apto bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tecnico t WHERE t.id_tecnico = ? AND t.activo = 1 AND t.administrador_fk = ? AND t.fk_idempresa = ?
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tecnico t WHERE t.id_tecnico = ? AND t.activo = 1 AND (t.administrador_fk = ? OR ? = -1) AND t.fk_idempresa = ?
 		AND (? = 0 OR EXISTS(SELECT 1 FROM tecnico_colonia tc WHERE tc.tecnicofk = t.id_tecnico AND tc.coloniafk = ?)))`,
-		idTecnico, e.Jefe, e.Empresa, idColonia, idColonia).Scan(&apto)
+		idTecnico, e.Jefe, e.Jefe, e.Empresa, idColonia, idColonia).Scan(&apto)
 	return apto, err
 }

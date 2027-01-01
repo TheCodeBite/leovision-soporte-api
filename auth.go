@@ -26,25 +26,29 @@ const (
 	puestoDueno         int64 = 3
 
 	duracionSesion = 24 * time.Hour
-	iteraciones    = 600_000
+
+	todaLaEmpresa int64 = -1 // En lugar de un administrador: el dueño manda sobre todos.
+	iteraciones         = 600_000
 )
 
 var (
 	errSesion = fallo(http.StatusUnauthorized, "Tu sesión terminó. Inicia sesión de nuevo.")
-	// 423 le avisa al panel que cierre la sesión del cobrador dado de baja.
+	// 423 le avisa al panel que cierre la sesión del cobrador o administrador dado de baja.
 	errBaja = fallo(http.StatusLocked, "Tu cuenta está dada de baja. Habla con tu administrador.")
 )
 
 type empleado struct {
 	ID, Puesto, Empresa int64
 	Nombre              string
-	Asigna              bool  // Puede asignar técnicos: el administrador siempre; el cobrador, con permiso.
-	Jefe                int64 // Administrador dueño de los técnicos que puede asignar.
+	Asigna              bool  // Puede asignar técnicos: el administrador y el dueño siempre; el cobrador, con permiso.
+	Jefe                int64 // Administrador de los técnicos que puede asignar. El dueño usa todaLaEmpresa.
+	EditaCargos         bool  // Puede cambiar los cargos adicionales: el dueño siempre; el administrador, si el dueño no lo bloqueó.
 }
 
 type tecnico struct {
 	ID, Empresa int64
 	Nombre      string
+	Cobra       bool // Puede recibir pagos en el domicilio.
 }
 
 // autenticarEmpleado abre el token que genera el backend Java (AES/ECB/PKCS5) y
@@ -77,9 +81,9 @@ func (s *servidor) autenticarEmpleado(r *http.Request) (empleado, error) {
 	var clave string
 	var baja bool
 	err = s.db.QueryRowContext(r.Context(), `SELECT id, puestofk, fk_idempresa, CONCAT(nombre, ' ', apellidos), contrasena,
-			puestofk = 2 AND COALESCE(activo, 0) = 1, puestofk = 1 OR (puestofk = 2 AND asigna_tecnico = 1),
-			IF(puestofk = 1, id, COALESCE(administrador_fk, 0))
-		FROM cliente WHERE id = ? AND fk_idempresa IS NOT NULL`, token.ID).Scan(&e.ID, &e.Puesto, &e.Empresa, &e.Nombre, &clave, &baja, &e.Asigna, &e.Jefe)
+			puestofk IN (1, 2) AND COALESCE(activo, 0) = 1, puestofk IN (1, 3) OR (puestofk = 2 AND asigna_tecnico = 1),
+			CASE puestofk WHEN 1 THEN id WHEN 3 THEN -1 ELSE COALESCE(administrador_fk, 0) END, puestofk = 3 OR (puestofk = 1 AND edita_cargos = 1)
+		FROM cliente WHERE id = ? AND fk_idempresa IS NOT NULL`, token.ID).Scan(&e.ID, &e.Puesto, &e.Empresa, &e.Nombre, &clave, &baja, &e.Asigna, &e.Jefe, &e.EditaCargos)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, errSesion
 	}
@@ -117,8 +121,8 @@ func (s *servidor) autenticarTecnico(r *http.Request) (tecnico, error) {
 	if err != nil || time.Now().Unix() >= vence {
 		return t, errSesion
 	}
-	err = s.db.QueryRowContext(r.Context(), `SELECT id_tecnico, fk_idempresa, CONCAT(nombre, ' ', apellidos)
-		FROM tecnico WHERE id_tecnico = ? AND activo = 1`, partes[0]).Scan(&t.ID, &t.Empresa, &t.Nombre)
+	err = s.db.QueryRowContext(r.Context(), `SELECT id_tecnico, fk_idempresa, CONCAT(nombre, ' ', apellidos), cobra
+		FROM tecnico WHERE id_tecnico = ? AND activo = 1`, partes[0]).Scan(&t.ID, &t.Empresa, &t.Nombre, &t.Cobra)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, errSesion
 	}
